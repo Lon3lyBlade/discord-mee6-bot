@@ -15,6 +15,7 @@ LAVALINK_PASSWORD = os.environ.get("LAVALINK_SERVER_PASSWORD")
 LAVALINK_SECURE = os.environ.get("LAVALINK_SECURE", "false").lower() == "true"
 
 MAX_QUEUE_PREVIEW = 10
+SEARCH_TIMEOUT = 20  # Sekunden, bis /play eine Fehlermeldung statt endlosem "sucht..." zeigt
 
 
 def format_duration(length_ms: int) -> str:
@@ -159,7 +160,14 @@ class Music(commands.Cog):
         player.text_channel = interaction.channel
 
         try:
-            result = await self._search_track(query)
+            result = await asyncio.wait_for(self._search_track(query), timeout=SEARCH_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.error("Songsuche nach %ss abgebrochen (Lavalink antwortet nicht): %s", SEARCH_TIMEOUT, query)
+            await interaction.followup.send(
+                "Die Suche hat zu lange gedauert. Lavalink/YouTube antwortet nicht - bitte das Lavalink-Log prüfen.",
+                ephemeral=True,
+            )
+            return
         except wavelink.LavalinkLoadException:
             await interaction.followup.send("Dieser Link konnte nicht geladen werden.", ephemeral=True)
             return
