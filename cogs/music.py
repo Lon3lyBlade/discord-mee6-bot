@@ -15,7 +15,17 @@ LAVALINK_PASSWORD = os.environ.get("LAVALINK_SERVER_PASSWORD")
 LAVALINK_SECURE = os.environ.get("LAVALINK_SECURE", "false").lower() == "true"
 
 MAX_QUEUE_PREVIEW = 10
-SEARCH_TIMEOUT = 20  # Sekunden, bis /play eine Fehlermeldung statt endlosem "sucht..." zeigt
+# Obergrenzen in Sekunden, damit /play immer antwortet statt bei "denkt nach..." zu hängen.
+SEARCH_TIMEOUT = 20
+VOICE_TIMEOUT = 15
+
+# Discord verlangt in Sprachkanälen Ende-zu-Ende-Verschlüsselung (DAVE) und trennt Clients
+# ohne Unterstützung mit Close-Code 4017. Lavalink kann das erst ab dieser Version.
+MIN_LAVALINK_VERSION = (4, 2, 0)
+
+NODE_UNAVAILABLE_MESSAGE = (
+    "Der Musik-Server (Lavalink) ist aktuell nicht erreichbar. Läuft der Lavalink-Container?"
+)
 
 
 def format_duration(length_ms: int) -> str:
@@ -39,6 +49,8 @@ class Music(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._connect_task: asyncio.Task | None = None
+        self._connect_locks: dict[int, asyncio.Lock] = {}
+        self._outdated_lavalink: str | None = None
 
     async def cog_load(self) -> None:
         if not LAVALINK_PASSWORD:
@@ -73,6 +85,30 @@ class Music(commands.Cog):
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:
         logger.info("Lavalink-Node verbunden: %s (Session-ID: %s)", payload.node.uri, payload.session_id)
 
+        # Nach einem Lavalink-Neustart kennt der Server die alten Player nicht mehr. Ohne
+        # Aufräumen würde das nächste /play in einen Player ohne Sprachverbindung laufen.
+        if not payload.resumed:
+            for player in list(payload.node.players.values()):
+                await self._discard_player(player)
+
+        try:
+            info = await payload.node.fetch_info()
+        except Exception:
+            logger.warning("Lavalink-Version konnte nicht abgefragt werden.", exc_info=True)
+            return
+
+        version = info.version
+        if (version.major, version.minor, version.patch) < MIN_LAVALINK_VERSION:
+            self._outdated_lavalink = version.semver
+            logger.error(
+                "Lavalink %s ist zu alt: Discord-Sprachkanäle brauchen mindestens Version %s.",
+                version.semver,
+                ".".join(map(str, MIN_LAVALINK_VERSION)),
+            )
+        else:
+            self._outdated_lavalink = None
+            logger.info("Lavalink-Version: %s", version.semver)
+
     @commands.Cog.listener()
     async def on_wavelink_track_start(self, payload: wavelink.TrackStartEventPayload) -> None:
         player = payload.player
@@ -96,6 +132,75 @@ class Music(commands.Cog):
             await player.text_channel.send(embed=embed)
         except discord.Forbidden:
             pass
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_exception(self, payload: wavelink.TrackExceptionEventPayload) -> None:
+        # Das nächste Lied startet Wavelink selbst (autoplay), hier wird nur informiert.
+        logger.error("Wiedergabe von %r fehlgeschlagen: %s", payload.track.title, payload.exception)
+        reason = payload.exception.get("message") or "unbekannter Fehler"
+        await self._notify(
+            payload.player, f"⚠️ **{payload.track.title}** konnte nicht abgespielt werden: {reason}"
+        )
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_stuck(self, payload: wavelink.TrackStuckEventPayload) -> None:
+        # Bei einem hängenden Track schickt Lavalink kein Track-Ende, die Warteschlange
+        # würde ohne skip() also stehen bleiben.
+        logger.error("Wiedergabe von %r hängt, wird übersprungen.", payload.track.title)
+        await self._notify(payload.player, f"⚠️ **{payload.track.title}** hängt und wird übersprungen.")
+        if payload.player is not None:
+            await payload.player.skip(force=True)
+
+    @commands.Cog.listener()
+    async def on_wavelink_websocket_closed(self, payload: wavelink.WebsocketClosedEventPayload) -> None:
+        logger.warning("Discord-Sprachverbindung geschlossen: %s (%s)", payload.code, payload.reason)
+        if payload.code is wavelink.DiscordVoiceCloseType.DAVE_PROTOCOL_REQUIRED:
+            await self._notify(payload.player, f"⚠️ {self._outdated_message()}")
+
+    def _outdated_message(self) -> str:
+        installed = f" (installiert: {self._outdated_lavalink})" if self._outdated_lavalink else ""
+        minimum = ".".join(map(str, MIN_LAVALINK_VERSION))
+        return (
+            f"Discord lehnt die Sprachverbindung ab, weil Lavalink zu alt ist{installed}. "
+            f"Nötig ist mindestens Version {minimum} - bitte den Lavalink-Container aktualisieren."
+        )
+
+    @staticmethod
+    async def _notify(player: wavelink.Player | None, message: str) -> None:
+        if not isinstance(player, MusicPlayer) or player.text_channel is None:
+            return
+        try:
+            await player.text_channel.send(message)
+        except discord.HTTPException:
+            logger.warning("Musik-Hinweis konnte nicht gesendet werden: %s", message)
+
+    @staticmethod
+    async def _discard_player(player: discord.VoiceProtocol) -> None:
+        """Räumt einen Player ohne funktionierende Sprachverbindung vollständig ab."""
+        try:
+            await player.disconnect(force=True)
+        except Exception:
+            logger.warning("Defekter Player konnte nicht sauber getrennt werden.", exc_info=True)
+            player.cleanup()
+
+    async def _connect_player(
+        self, voice_channel: discord.VoiceChannel | discord.StageChannel, text_channel: discord.abc.Messageable
+    ) -> MusicPlayer:
+        def create_player(client: discord.Client, channel: discord.abc.Connectable) -> MusicPlayer:
+            # Text-Channel schon vor dem Verbinden setzen, damit auch Fehler während des
+            # Verbindungsaufbaus (z. B. Close-Code 4017) gemeldet werden können.
+            player = MusicPlayer(client, channel)
+            player.text_channel = text_channel
+            return player
+
+        try:
+            return await voice_channel.connect(cls=create_player, timeout=VOICE_TIMEOUT, self_deaf=True)
+        except wavelink.ChannelTimeoutException:
+            # discord.py räumt nur bei asyncio.TimeoutError auf, Wavelink wirft aber eine
+            # eigene Exception - der halbfertige Player bliebe sonst für immer registriert.
+            if voice_channel.guild.voice_client is not None:
+                await self._discard_player(voice_channel.guild.voice_client)
+            raise
 
     @staticmethod
     def _get_player(interaction: discord.Interaction) -> MusicPlayer | None:
@@ -123,10 +228,8 @@ class Music(commands.Cog):
     @app_commands.describe(query="Songname, Künstler oder ein Link (YouTube/Spotify/Apple Music/SoundCloud).")
     @app_commands.guild_only()
     async def play(self, interaction: discord.Interaction, query: str) -> None:
-        if not wavelink.Pool.nodes:
-            await interaction.response.send_message(
-                "Das Musik-System ist nicht konfiguriert (kein Lavalink-Server erreichbar).", ephemeral=True
-            )
+        if not any(node.status is wavelink.NodeStatus.CONNECTED for node in wavelink.Pool.nodes.values()):
+            await interaction.response.send_message(NODE_UNAVAILABLE_MESSAGE, ephemeral=True)
             return
 
         voice_state = interaction.user.voice if isinstance(interaction.user, discord.Member) else None
@@ -139,20 +242,36 @@ class Music(commands.Cog):
         voice_channel = voice_state.channel
         await interaction.response.defer()
 
-        player = self._get_player(interaction)
-        if player is None:
-            try:
-                player = await voice_channel.connect(cls=MusicPlayer, self_deaf=True)
-            except discord.ClientException:
-                await interaction.followup.send("Ich bin bereits mit einem Sprachkanal verbunden.", ephemeral=True)
-                return
-            except asyncio.TimeoutError:
-                await interaction.followup.send(
-                    "Zeitüberschreitung beim Verbinden mit dem Sprachkanal. Habe ich die nötige Berechtigung?",
-                    ephemeral=True,
-                )
-                return
-        elif player.channel.id != voice_channel.id:
+        # Lock pro Server: Zwei gleichzeitige /play sollen sich einen Verbindungsaufbau teilen.
+        async with self._connect_locks.setdefault(interaction.guild.id, asyncio.Lock()):
+            player = self._get_player(interaction)
+            if player is not None and not player.connected:
+                await self._discard_player(player)
+                player = None
+
+            if player is None:
+                try:
+                    player = await self._connect_player(voice_channel, interaction.channel)
+                except discord.ClientException:
+                    await interaction.followup.send(
+                        "Ich bin bereits mit einem Sprachkanal verbunden.", ephemeral=True
+                    )
+                    return
+                except wavelink.InvalidNodeException:
+                    await interaction.followup.send(NODE_UNAVAILABLE_MESSAGE, ephemeral=True)
+                    return
+                except wavelink.ChannelTimeoutException:
+                    logger.error("Verbindung mit Sprachkanal %s fehlgeschlagen (Timeout).", voice_channel)
+                    await interaction.followup.send(
+                        self._outdated_message()
+                        if self._outdated_lavalink
+                        else "Zeitüberschreitung beim Verbinden mit dem Sprachkanal. Darf ich dort beitreten "
+                        "und sprechen? Falls ja, bitte das Lavalink-Log prüfen.",
+                        ephemeral=True,
+                    )
+                    return
+
+        if player.channel.id != voice_channel.id:
             await interaction.followup.send(f"Ich bin bereits in {player.channel.mention} aktiv.", ephemeral=True)
             return
 
@@ -168,13 +287,13 @@ class Music(commands.Cog):
                 ephemeral=True,
             )
             return
-        except wavelink.LavalinkLoadException:
-            await interaction.followup.send("Dieser Link konnte nicht geladen werden.", ephemeral=True)
+        except wavelink.LavalinkLoadException as error:
+            logger.error("Lavalink konnte %r nicht laden: %s (%s)", query, error.error, error.cause)
+            reason = error.error or "unbekannter Fehler"
+            await interaction.followup.send(f"Das konnte nicht geladen werden: {reason}", ephemeral=True)
             return
         except wavelink.InvalidNodeException:
-            await interaction.followup.send(
-                "Das Musik-System ist nicht konfiguriert (kein Lavalink-Server erreichbar).", ephemeral=True
-            )
+            await interaction.followup.send(NODE_UNAVAILABLE_MESSAGE, ephemeral=True)
             return
         except Exception:
             logger.exception("Fehler bei der Songsuche für Query: %s", query)
@@ -196,7 +315,13 @@ class Music(commands.Cog):
             await interaction.followup.send(f"🎶 **{track.title}** zur Warteschlange hinzugefügt.")
 
         if not player.playing and not player.queue.is_empty:
-            await player.play(player.queue.get())
+            try:
+                await player.play(player.queue.get())
+            except (wavelink.LavalinkException, wavelink.NodeException):
+                logger.exception("Lavalink konnte die Wiedergabe nicht starten.")
+                await interaction.followup.send(
+                    "Lavalink konnte die Wiedergabe nicht starten - bitte das Lavalink-Log prüfen.", ephemeral=True
+                )
 
     @app_commands.command(name="skip", description="Überspringt den aktuellen Song.")
     @app_commands.guild_only()
@@ -266,11 +391,16 @@ class Music(commands.Cog):
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         if isinstance(error, app_commands.NoPrivateMessage):
-            await interaction.response.send_message(
-                "Dieser Befehl funktioniert nur auf einem Server.", ephemeral=True
-            )
+            message = "Dieser Befehl funktioniert nur auf einem Server."
         else:
-            raise error
+            logger.error("Unerwarteter Fehler in einem Musik-Befehl.", exc_info=error)
+            message = "Da ist etwas schiefgelaufen - Details stehen im Bot-Log."
+
+        # Nach defer() bleibt "denkt nach..." stehen, bis eine Followup-Nachricht kommt.
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
 
 
 async def setup(bot: commands.Bot) -> None:
