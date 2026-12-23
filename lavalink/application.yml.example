@@ -7,8 +7,9 @@
 # Spotify-Zugangsdaten: kostenlose App unter https://developer.spotify.com/dashboard
 # anlegen (Client-ID + Client-Secret, kein spezieller API-Zugriff nötig, da LavaSrc nur
 # Metadaten von Spotify holt und die eigentliche Wiedergabe über YouTube auflöst).
-# Apple Music benötigt kein eigenes Secret - LavaSrc holt sich automatisch einen
-# anonymen Media-API-Token (mediaAPIToken darf leer bleiben).
+#
+# Benötigt Lavalink 4.2.0 oder neuer: Discord verlangt in Sprachkanälen Ende-zu-Ende-
+# Verschlüsselung (DAVE), ältere Versionen werden mit Close-Code 4017 getrennt.
 
 server:
   port: 2333
@@ -39,7 +40,7 @@ lavalink:
   plugins:
     - dependency: "dev.lavalink.youtube:youtube-plugin:1.18.2"
       repository: "https://maven.lavalink.dev/releases"
-    - dependency: "com.github.topi314.lavasrc:lavasrc-plugin:4.2.0"
+    - dependency: "com.github.topi314.lavasrc:lavasrc-plugin:4.8.3"
       repository: "https://maven.lavalink.dev/releases"
 
 plugins:
@@ -50,12 +51,16 @@ plugins:
     allowDirectPlaylistIds: true
     # Von den youtube-source-Clients unterstützt laut dessen README NUR "TV" OAuth
     # (und braucht es sogar zwingend für Wiedergabe) - MUSIC liefert nur die
-    # ytmsearch-Suche (kann selbst nicht abspielen), WEB/MWEB sind solide
-    # Playback-Fallbacks für nicht gesperrte Videos ohne Login-Zwang.
+    # ytmsearch-Suche (kann selbst nicht abspielen). Die Clients werden der Reihe nach
+    # probiert, bis einer das Video liefert - mehrere Einträge sind also Ausweichmöglichkeiten,
+    # falls YouTube einzelne davon wieder sperrt.
     clients:
       - MUSIC
+      - ANDROID_VR
       - WEB
       - MWEB
+      - WEBEMBEDDED
+      - TVHTML5_SIMPLY
       - TV
     # YouTube verlangt inzwischen für viele Videos/Server-IPs ein eingeloggtes Konto
     # ("This video requires login"). Beim ersten Start (oauth.enabled: true, kein
@@ -72,7 +77,11 @@ plugins:
       - "ytsearch:%QUERY%"
     sources:
       spotify: true
-      applemusic: true
+      # Bewusst aus: LavaSrc braucht für Apple Music schon beim Start einen Token (leer =
+      # es holt ihn von music.apple.com). Klappt das nicht, startet Lavalink gar nicht
+      # erst und die gesamte Musikfunktion fällt aus - auch YouTube. Nur auf true setzen,
+      # wenn Apple-Music-Links wirklich gebraucht werden.
+      applemusic: false
       youtube: true
       deezer: false
       yandexmusic: false
