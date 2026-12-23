@@ -18,6 +18,8 @@ services:
   # lavalink/application.yml" ausführen und dort die Platzhalter ausfüllen, siehe
   # README.md für Details.
   lavalink:
+    # Mindestens 4.2.0 nötig (Discord-Sprachverschlüsselung DAVE). Ein früher geladenes
+    # ":4"-Image kann älter sein - dann "docker compose pull lavalink" ausführen.
     image: ghcr.io/lavalink-devs/lavalink:4
     container_name: discord-bot-lavalink
     restart: unless-stopped

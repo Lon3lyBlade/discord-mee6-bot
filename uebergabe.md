@@ -304,6 +304,19 @@ Git-Repo ist initialisiert, Remote ist ein **privates** GitHub-Repo
   versehentlich zurück auf ein direktes `await wavelink.Pool.connect(...)` wechseln.
   Sonstige Fehler (ungültiger Link → `wavelink.LavalinkLoadException`, keine Ergebnisse,
   fehlende Berechtigung/Timeout beim Voice-Connect) werden pro Command einzeln abgefangen.
+  **Weitere Fallstricke** (führten zu endlosem "denkt nach..." bei `/play`):
+  - Wavelink wirft beim Verbinden `wavelink.ChannelTimeoutException`, das ist **kein**
+    `asyncio.TimeoutError`. discord.py räumt den halbfertigen Player dann auch nicht selbst
+    ab, das macht `_connect_player()`/`_discard_player()`.
+  - `wavelink.Pool.nodes` enthält auch **getrennte** Nodes; der Player-Konstruktor wirft
+    dann `InvalidNodeException`. Deshalb auf `NodeStatus.CONNECTED` prüfen.
+  - Nach einem Lavalink-Neustart (`resumed == False`) kennt der Node die alten Player nicht
+    mehr, `on_wavelink_node_ready` verwirft sie. Sonst: Song eingereiht, aber kein Ton.
+  - Nach `defer()` muss jeder Pfad eine Followup-Nachricht senden, auch der Error-Handler.
+- **Versionen:** Lavalink ≥ 4.2.0 und Wavelink ≥ 3.5.2 gehören zusammen (DAVE). Neueres
+  Lavalink lehnt den Voice-State ohne `channelId` (Wavelink 3.4.x) mit HTTP 400 ab.
+- **Apple Music ist in `application.yml.example` aus:** Fehlt LavaSrc beim Start der
+  Apple-Token, bricht der komplette Lavalink-Start ab, nicht nur Apple Music.
 - Erfordert `discord.Intents.default()`s `voice_states` (nicht-privilegiert, bereits
   standardmäßig aktiv in `bot.py` — keine Änderung an den Intents nötig).
 - **Kein Dashboard-Pendant.** Reine Slash-Command-Funktionalität, analog zu Moderation.

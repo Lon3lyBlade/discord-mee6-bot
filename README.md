@@ -125,11 +125,20 @@ eigenen Container/Prozess**, nicht im Python-Bot-Container mit.
 - Ohne gesetztes `LAVALINK_SERVER_PASSWORD` bzw. ohne erreichbaren Lavalink-Node bleiben
   die Musik-Slash-Commands einfach deaktiviert (freundliche Fehlermeldung statt Crash) —
   der restliche Bot startet unabhängig davon ganz normal.
+- **Lavalink-Version:** mindestens **4.2.0**. Discord verlangt in Sprachkanälen
+  Ende-zu-Ende-Verschlüsselung (DAVE), ältere Versionen werden getrennt (Close-Code 4017,
+  Songs starten ohne Ton). Der Bot meldet eine zu alte Version im Log und im Channel.
 - Spotify- und Apple-Music-Links/-Suchen laufen über das
   [LavaSrc](https://github.com/topi314/LavaSrc)-Plugin: Es löst dort nur Metadaten auf,
   die eigentliche Wiedergabe erfolgt über die passende YouTube-Quelle. Dafür wird (kostenlos)
-  eine Spotify-App unter https://developer.spotify.com/dashboard benötigt; Apple Music
-  braucht kein eigenes Secret.
+  eine Spotify-App unter https://developer.spotify.com/dashboard benötigt. Apple Music ist
+  in der Vorlage **deaktiviert** (`applemusic: false`): Bekommt LavaSrc beim Start keinen
+  Apple-Token, startet Lavalink gar nicht und auch YouTube fällt aus.
+
+**Wenn `/play` nicht funktioniert:** Zuerst das Log des Lavalink-Containers öffnen. Steht
+dort am Ende nicht `Lavalink is ready to accept connections`, sondern `Application failed`,
+nennt die letzte `Caused by:`-Zeile den Grund - bei `Apple Music API token is empty or null`
+in der `application.yml` `applemusic: false` setzen und den Container neu starten.
 
 ## Deployment
 
